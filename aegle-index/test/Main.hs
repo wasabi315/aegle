@@ -5,6 +5,8 @@ import Aegle.Core.Name qualified as TS
 import Aegle.Database.Backend qualified as DB
 import Aegle.Index qualified as Index
 import Control.Foldl qualified as Foldl
+import Data.List (isInfixOf)
+import Data.Text qualified as T
 import Data.Set qualified as S
 import Paths_aegle_index (getDataFileName)
 import Test.Tasty
@@ -34,6 +36,21 @@ tests = testGroup "Aegle.Index"
       -- remaining reexports have an indexed target
       assertBool "reexports should reference indexed definitions" $
         all (\e -> e.canonicalName `S.member` indexedNames) exports
+  , localOption (mkTimeout 60_000_000) $
+      testCase "large natural-number literals are not expanded" do
+        fixture <- getDataFileName "test/fixtures/literals"
+        fragments <-
+          Index.index (config fixture) silentLogger (Foldl.generalize Foldl.list)
+        let signature name =
+              [show d.signature | d <- allDefinitions fragments, d.name.name == name]
+        case signature "small" of
+          [sig] -> assertBool "3 is unary" $ T.count "suc" (T.pack sig) >= 3
+          sigs -> assertFailure $ "unexpected signatures: " <> show sigs
+        case signature "large" of
+          [sig] -> do
+            assertBool "8380415 is a constant" $ "8380415" `isInfixOf` sig
+            assertBool "the signature is small" $ length sig < 10_000
+          sigs -> assertFailure $ "unexpected signatures: " <> show (map (take 200) sigs)
   ]
   where
     config fixture = Index.Config [Index.LibraryConfig Index.None fixture]
