@@ -93,6 +93,12 @@ Index Agda libraries listed in a YAML config file.
 stack exec aegle -- index aegle_config.yaml
 ```
 
+Progress is written to `.aegle-log/progress.log` (follow it with `tail -f`).
+Every 30 seconds (`--heartbeat SECONDS`, 0 disables) Aegle also reports the
+module in progress, throughput, resident memory and GHC heap statistics.
+To stop with a heap-overflow error instead of exhausting system memory, limit
+the heap, e.g. `aegle index aegle_config.yaml +RTS -M16g -RTS`.
+
 ### Search from the CLI
 
 ```sh
