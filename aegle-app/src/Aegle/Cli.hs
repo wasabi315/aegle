@@ -37,6 +37,7 @@ instance HasParser Command where
         connSetting <- connectionSetting
         configFile <- argSetting "CONFIG_FILE" "YAML file listing Agda libraries to index" str
         enableStatistics <- longSwitchSetting "statistics" "Collect statistics"
+        logDefinitionTimes <- longSwitchSetting "log-definition-times" "Write the translation time of every definition to .aegle-log/definitions.log"
         pure $ Index Index.Command {..}
 
       search = command "search" "Search within indexed library" do

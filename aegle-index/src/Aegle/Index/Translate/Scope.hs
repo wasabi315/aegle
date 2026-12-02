@@ -23,7 +23,7 @@ import Agda.Utils.Monad (ifNotM)
 translateScope :: ScopeInfo -> Transl TS.LibraryFragment
 translateScope scopeInfo = do
   let pubNames = collectPublicNames scopeInfo
-  definitions <- forMaybe (S.toList pubNames) \aname -> do
+  definitions <- forMaybe (S.toList pubNames) \aname -> definitionStep aname do
     def <- getConstInfo aname
     translateDefinition def
   libName <- translateLibName <$> lookupModuleOrigin scopeInfo._scopeCurrent

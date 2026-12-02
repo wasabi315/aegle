@@ -6,10 +6,15 @@ module Aegle.Index
     LibraryConfig (..),
     TransparentDefPolicy (..),
     Logger,
+    module Aegle.Index.Progress,
+    IndexFailure (..),
+    agdaVersion,
   )
 where
 
 import Aegle.Database.Backend qualified as TS
+import Aegle.Index.Failure
+import Aegle.Index.Progress
 import Aegle.Index.Translate (runTransl)
 import Aegle.Index.Translate qualified as Transl
 import Aegle.Index.Translate.Scope
@@ -28,12 +33,15 @@ import Agda.Utils.FileName
 import Agda.Utils.IO.Directory
 import Agda.Utils.Impossible (__IMPOSSIBLE__)
 import Agda.Utils.Maybe (ifJustM)
+import Agda.Version qualified
 import Control.Foldl qualified as Foldl
 import Data.Set qualified as S
 import Data.Text qualified as T
 import Prettyprinter qualified as P
 import Prettyprinter.Render.Terminal qualified as P
 import System.Directory
+import GHC.Clock (getMonotonicTime)
+import System.FilePath ((</>))
 import System.FilePath.Find qualified as Find
 
 --------------------------------------------------------------------------------
@@ -58,26 +66,33 @@ type Logger = "logName" :? T.Text -> P.Doc P.AnsiStyle -> IO ()
 -- TODO: make indexer an Agda backend when Agda supports --build-library for arbitrary backend
 
 -- Entrypoint
-index :: Config -> Logger -> TS.DbBuilder IO a -> IO a
-index Config {..} logger builder = do
+index :: Config -> Logger -> Reporter -> TS.DbBuilder IO a -> IO a
+index Config {..} logger reporter builder = do
   primLibConfig <- liftIO loadPrimLibConfig
   let libConfigs = primLibConfig : libraryConfigs
   -- each library is traversed twice for lower memory residency
   (transparentDefs, moduleOrigins) <-
-    flip foldMap libConfigs \config -> foldLibrarySources config.path do
+    flip foldMap libConfigs \config -> foldLibrarySources reporter Collect config.path \_ ->
       (,)
         <$> collectTransparentDefs logger config.transparentDefPolicy
         <*> collectModuleOrigins
-  let config = Transl.Config {..}
   builder <-
     foldM
-      ( \builder libConfig -> foldLibrarySources libConfig.path do
+      ( \builder libConfig -> foldLibrarySources reporter Translate libConfig.path \library -> do
+          let onDefinition name secs =
+                reporter $ Event library Translate $ DefinitionTranslated name secs
+              config = Transl.Config {..}
           Foldl.premapM (translate config) do
             Foldl.hoists liftIO (Foldl.duplicateM builder)
       )
       builder
       libConfigs
   extractM builder
+
+-- | Version of the Agda library Aegle is built against. Interfaces are read
+-- and written by this version, not by an external @agda@ executable.
+agdaVersion :: String
+agdaVersion = Agda.Version.version
 
 loadPrimLibConfig :: IO LibraryConfig
 loadPrimLibConfig = do
@@ -143,12 +158,14 @@ decideAllTransparency logger opaques src = withModuleInfo src \modInfo -> do
           pure (mempty, excluded)
   where
     logTransp modName name =
-      logger ! #logName ("transp/" <> modName) $ P.pretty name P.<+> P.colon P.<+> "transparent"
+      logger ! #logName "transp" $
+        P.pretty modName P.<+> P.pretty name P.<+> P.colon P.<+> "transparent"
 
     logOpaque modName name reason =
       logger
-        ! #logName ("transp/" <> modName)
-        $ ( P.pretty name
+        ! #logName "transp"
+        $ ( P.pretty modName
+              P.<+> P.pretty name
               P.<+> P.colon
               P.<+> "opaque"
               P.<+> P.parens
@@ -175,16 +192,26 @@ translate config src = withModuleInfo src \modInfo -> do
 --------------------------------------------------------------------------------
 -- Utils
 
-foldLibrarySources :: FilePath -> Foldl.FoldM TCM Source r -> IO r
-foldLibrarySources libPath fold = withCurrentDirectory libPath do
+-- | Fold over the source files of a library, reporting progress and
+-- annotating failures with the library, phase and source file. The fold is
+-- given the library name.
+foldLibrarySources ::
+  Reporter ->
+  Phase ->
+  FilePath ->
+  (T.Text -> Foldl.FoldM TCM Source r) ->
+  IO r
+foldLibrarySources reporter phase libPath mkFold = withCurrentDirectory libPath do
   (Right (_, opts), _) <- pure $ runOptM $ parseBackendOptions [] [] defaultOptions
   runTCMTop' do
     setCommandLineOptions =<< addTrustedExecutables opts
-    AgdaLibFile {_libIncludes = paths, _libPragmas = libOpts} <-
+    AgdaLibFile {_libName = libName, _libIncludes = paths, _libPragmas = libOpts} <-
       libToTCM (getAgdaLibFile libPath) >>= \case
         [file] -> pure file
         [] -> aegleError "No libraries found to index"
         _ -> __IMPOSSIBLE__
+    let library = T.pack $ prettyShow libName
+        report = liftIO . reporter . Event library phase
     checkAndSetOptionsFromPragma libOpts
     importPrimitiveModules
 
@@ -192,7 +219,25 @@ foldLibrarySources libPath fold = withCurrentDirectory libPath do
       liftIO $ sort . map Find.infoPath <$> do
         foldMap (findWithInfo (pure True) (hasAgdaExtension <$> Find.filePath)) paths
 
-    flip Foldl.foldM files $ Foldl.premapM parseFile fold
+    let total = length files
+        reportModule :: (Int, FilePath) -> (Source -> TCM a) -> TCM a
+        reportModule (i, file) act = withModuleContext library phase (libPath </> file) do
+          report $ ModuleStarted i total file
+          start <- liftIO getMonotonicTime
+          result <- act =<< parseFile file
+          end <- liftIO getMonotonicTime
+          report $ ModuleFinished i total file (end - start)
+          pure result
+    start <- liftIO getMonotonicTime
+    report $ LibraryStarted total
+    result <- case mkFold library of
+      Foldl.FoldM step begin done ->
+        Foldl.foldM
+          (Foldl.FoldM (\acc src -> reportModule src (step acc)) begin done)
+          (zip [1 ..] files)
+    end <- liftIO getMonotonicTime
+    report $ LibraryFinished total (end - start)
+    pure result
 
 parseFile :: FilePath -> TCM Source
 parseFile file = do

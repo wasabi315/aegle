@@ -44,6 +44,7 @@ library
       Aegle.Cli
       Aegle.Cli.Index
       Aegle.Cli.Interactive
+      Aegle.Cli.LogFiles
       Aegle.Cli.Search
       Aegle.Cli.Serve
       Aegle.Web
