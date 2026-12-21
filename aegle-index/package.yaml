@@ -96,8 +96,8 @@ library:
   source-dirs: src
 
 data-files:
-  - test/fixtures/reexports/*.agda-lib
-  - test/fixtures/reexports/src/*.agda
+  - test/fixtures/*/*.agda-lib
+  - test/fixtures/*/src/*.agda
 
 tests:
   aegle-index-test:

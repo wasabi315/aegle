@@ -28,7 +28,9 @@ import Agda.TypeChecking.Telescope
 import Agda.Utils.Function
 import Agda.Utils.Impossible (__IMPOSSIBLE__)
 import Agda.Utils.Monad
+import Aegle.Core.Name qualified as TS
 import Data.Set qualified as S
+import Data.Text qualified as T
 
 --------------------------------------------------------------------------------
 -- Agda Internal term/type to our Term
@@ -217,10 +219,20 @@ translateLam ty _argi abs = do
         $ TS.Lam (fromString name)
         <$> translateTerm (absBody cod) (absBody abs)
 
+-- | Natural-number literals up to this bound are translated in unary
+-- (@suc (suc … zero)@), so that they match @suc@ patterns in queries. Larger
+-- literals become opaque constants: a unary 8380415 has millions of nodes.
+maxUnaryNatLiteral :: Integer
+maxUnaryNatLiteral = 1024
+
 translateLit :: Literal -> Transl TS.Term
 translateLit = \case
   LitNat n -> do
     zero <- translateQName =<< getBuiltinName_ BuiltinZero
     suc <- translateQName =<< getBuiltinName_ BuiltinSuc
-    pure $ iterate' n (TS.Opaque suc `TS.App`) (TS.Opaque zero)
+    pure
+      if n <= maxUnaryNatLiteral
+        then iterate' n (TS.Opaque suc `TS.App`) (TS.Opaque zero)
+        else -- an opaque constant named by the numeral, next to `zero`
+          TS.Opaque zero {TS.name = TS.Name (T.pack (show n))}
   x -> aegleError $ vcat ["cannot compile literal:", nest 2 $ prettyTCM x]
