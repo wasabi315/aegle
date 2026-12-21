@@ -4,6 +4,8 @@ module Aegle.Cli.Index
   )
 where
 
+import Aegle.Cli.Heartbeat
+import Aegle.Cli.LogFiles
 import Aegle.Database.Backend.PostgreSQL
 import Aegle.Index qualified as Index
 import Aegle.Index.Statistics
@@ -15,16 +17,16 @@ import Data.Set qualified as S
 import Data.Text qualified as T
 import Data.Vector qualified as V
 import Data.Yaml as Yaml
+import GHC.Clock (getMonotonicTime)
+import Numeric (showFFloat)
 import Deriving.Aeson
 import Hasql.Connection
 import Hasql.Connection.Setting
 import Prettyprinter
 import Prettyprinter.Render.Terminal
-import Prettyprinter.Render.Text
 import System.Directory
 import System.Exit
 import System.FilePath
-import System.IO
 
 --------------------------------------------------------------------------------
 -- Options
@@ -32,7 +34,9 @@ import System.IO
 data Command = Command
   { connSetting :: Setting,
     configFile :: FilePath,
-    enableStatistics :: Bool
+    enableStatistics :: Bool,
+    heartbeat :: Double,
+    logDefinitionTimes :: Bool
   }
 
 --------------------------------------------------------------------------------
@@ -40,36 +44,52 @@ data Command = Command
 index :: Command -> IO ()
 index Command {..} = do
   config <- loadConfigFile configFile
-  logger <- createLogger
-  let statsBuilder =
-        if enableStatistics
-          then Just <$> Foldl.generalize statisticsBuilder
-          else pure Nothing
+  withIndexLogger \logger -> do
+    logReporter <- progressReporter logger logDefinitionTimes
+    let emitHeartbeat msg = do
+          logger ! #logName "progress" $ pretty msg
+          logger ! defaults $ pretty msg
+    withHeartbeat heartbeat emitHeartbeat \heartbeatReporter -> do
+      let reporter event = logReporter event *> heartbeatReporter event
+      logger ! #logName "progress" $ "Aegle embeds Agda" <+> pretty Index.agdaVersion
+      let statsBuilder =
+            if enableStatistics
+              then Just <$> Foldl.generalize statisticsBuilder
+              else pure Nothing
+          logFailure (failure :: Index.IndexFailure) = do
+            logger ! #logName "progress" $ pretty (displayException failure)
+            throwIO failure
 
-  (health, stats) <- withConnect connSetting \conn -> do
-    migrate conn
-    Index.index config logger do
-      liftA2 (,) (newDbBuilder conn) statsBuilder
+      (health, stats) <- handle logFailure $ withConnect connSetting \conn -> do
+        migrate conn
+        Index.index config logger reporter do
+          liftA2 (,) (newDbBuilder conn) statsBuilder
 
-  logHealth logger health
-  traverse_ (JSON.encodeFile "stats.json") stats
+      logHealth logger health
+      traverse_ (JSON.encodeFile "stats.json") stats
 
-type Logger = "logName" :? T.Text -> Doc AnsiStyle -> IO ()
-
-createLogger :: IO Logger
-createLogger = do
-  cwd <- getCurrentDirectory
-  let logDir = cwd </> ".aegle-log"
-  removePathForcibly logDir
-  createDirectory logDir
-  pure \(ArgF logName) msg -> case logName of
-    Nothing -> Prettyprinter.Render.Terminal.hPutDoc stderr (msg <> line)
-    Just logName -> do
-      let logFile = logDir </> T.unpack logName <.> "log"
-          logDir' = takeDirectory logFile
-      createDirectoryIfMissing True logDir'
-      withFile logFile AppendMode \hdl ->
-        Prettyprinter.Render.Text.hPutDoc hdl (msg <> line)
+-- | Write every event to @progress.log@, prefixed with the elapsed time, and
+-- library boundaries to stderr. Definition timings go to @definitions.log@
+-- only if requested.
+progressReporter :: Logger -> Bool -> IO Index.Reporter
+progressReporter logger logDefinitionTimes = do
+  start <- getMonotonicTime
+  pure \event -> do
+    now <- getMonotonicTime
+    let msg =
+          brackets (pretty (showFFloat (Just 3) (now - start) "s"))
+            <+> pretty (Index.renderEvent event)
+    case event.step of
+      Index.DefinitionTranslated {}
+        | logDefinitionTimes -> logger ! #logName "definitions" $ msg
+        | otherwise -> pure ()
+      Index.LibraryStarted {} -> do
+        logger ! #logName "progress" $ msg
+        logger ! defaults $ msg
+      Index.LibraryFinished {} -> do
+        logger ! #logName "progress" $ msg
+        logger ! defaults $ msg
+      _ -> logger ! #logName "progress" $ msg
 
 --------------------------------------------------------------------------------
 -- Load config

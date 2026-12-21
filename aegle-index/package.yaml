@@ -19,6 +19,7 @@ dependencies:
   - deriving-aeson
   - directory
   - filemanip
+  - filepath
   - foldl
   - prettyprinter
   - prettyprinter-ansi-terminal

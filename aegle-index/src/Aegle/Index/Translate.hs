@@ -9,6 +9,7 @@ module Aegle.Index.Translate
     reduceTransparentDef,
     lookupModuleOrigin,
     isErasable,
+    definitionStep,
   )
 where
 
@@ -25,7 +26,11 @@ import Agda.TypeChecking.Telescope
 import Agda.Utils.Impossible (__IMPOSSIBLE__)
 import Agda.Utils.Monad
 import Data.IntMap qualified as IM
+import Aegle.Index.Failure (withDefinitionContext)
+import Agda.Syntax.Common.Pretty (prettyShow)
 import Data.Set qualified as S
+import Data.Text qualified as T
+import GHC.Clock (getMonotonicTime)
 
 --------------------------------------------------------------------------------
 -- Monad for translation
@@ -40,14 +45,18 @@ data Env = Env
     -- | Set of transparent definitions (already resolved)
     transparentDefs :: S.Set QName,
     -- | Module origins
-    moduleOrigins :: [(ModuleName, LibName)]
+    moduleOrigins :: [(ModuleName, LibName)],
+    -- | Called with the name and translation time of every definition
+    onDefinition :: T.Text -> Double -> IO ()
   }
 
 data Config = Config
   { -- | Set of transparent definitions (already resolved)
     transparentDefs :: S.Set QName,
     -- | Module origins
-    moduleOrigins :: [(ModuleName, LibName)]
+    moduleOrigins :: [(ModuleName, LibName)],
+    -- | Called with the name and translation time of every definition
+    onDefinition :: T.Text -> Double -> IO ()
   }
 
 runTransl :: Config -> Transl a -> TCM a
@@ -102,6 +111,16 @@ lookupModuleOrigin m = asks \env ->
     find
       (\(m', _) -> m' `isLeParentModuleOf` m)
       env.moduleOrigins
+
+-- | Translate one definition: time it, report it and annotate failures.
+definitionStep :: QName -> Transl a -> Transl a
+definitionStep name m = do
+  report <- asks (.onDefinition)
+  start <- liftIO getMonotonicTime
+  result <- mapReaderT (withDefinitionContext name) m
+  end <- liftIO getMonotonicTime
+  liftIO $ report (T.pack (prettyShow name)) (end - start)
+  pure result
 
 --------------------------------------------------------------------------------
 -- Erase level/size
